@@ -262,6 +262,24 @@ class AblationLifecycleTests(unittest.TestCase):
             ab.accept_trial(self.target, staged["activeTrial"], staged["candidateSha256"])
         self.assertEqual(self.target.read_bytes(), SOURCE)
 
+    def test_self_judged_flag_when_designer_is_a_subject_model(self):
+        summary = self.init()
+        self.assertFalse(summary["selfJudged"])
+        self.assertIsNone(summary["selfJudgedNote"])
+        self.assertFalse(any(cell["selfJudged"] for cell in summary["modelGuidance"]))
+        other = Path(self.temp.name) / "OTHER.md"
+        other.write_bytes(SOURCE)
+        summary = ab.init_session(other, MODELS + [DESIGNER], DESIGNER, 2, [], 1)
+        self.assertTrue(summary["selfJudged"])
+        self.assertIn("weaker", summary["selfJudgedNote"])
+        flags = {cell["modelId"]: cell["selfJudged"] for cell in summary["modelGuidance"]}
+        self.assertEqual(flags, {"provider/model-a": False, "provider/model-b": False, DESIGNER: True})
+        self.assertTrue(ab.session_summary(Path(summary["stateDirectory"]), self._state_for(other))["selfJudged"])
+
+    def _state_for(self, target):
+        root = Path(ab.session_dir(ab.canonical_target(target)))
+        return json.loads((root / "state.json").read_text())
+
     def test_accept_requires_trial_and_hash_then_rollback_and_redo_are_exact(self):
         os.chmod(self.target, 0o640)
         trial_id, candidate_sha = self.ready_trial()

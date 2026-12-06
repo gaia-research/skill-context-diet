@@ -214,6 +214,7 @@ Always include exact model/provider ID, judge ID, suite, parent and candidate ha
 
 ## Limitations
 
+- **Self-judging.** The designer model writes the cases and rubrics and also judges every run. When it is also in the `--models` list, the session reports `selfJudged: true` (in `status`, `accept` and `--json` output) because same-model design, judging and subject evidence is weaker. It is allowed, since a host may offer one model only, but claims must say so, e.g. "No regression was observed for `provider/model-a` in 3/3 paired runs; the designer and judge was the same model, so this is weaker evidence."
 - A finite suite and a model judge can miss implicit rules or interactions.
 - The bundled workflow is a controlled prompt simulation; it may not reproduce a host's actual context injection, tools, global instructions, or production routing.
 - Model/provider drift can make old results stale even when an identifier is unchanged.
