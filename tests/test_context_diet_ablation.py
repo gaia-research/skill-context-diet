@@ -413,8 +413,147 @@ class AblationLifecycleTests(unittest.TestCase):
         self.assertIn("exactJudgment", workflow)
         self.assertIn("repetitions > 10", workflow)
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
-        for required in ("context_diet_ablation.py", "ABLATION.md", "bakeoff.workflow.js", "ablation.workflow.js"):
+        for required in ("context_diet_ablation.py", "ABLATION.md", "bakeoff.workflow.js",
+                         "bakeoff-any-size.workflow.js", "ablation.workflow.js"):
             self.assertIn(required, installer)
+        any_size = (ROOT / "bakeoff-any-size.workflow.js").read_text(encoding="utf-8")
+        self.assertIn("context-diet-any-size-bakeoff", any_size)
+        self.assertIn("const FILE =", any_size)
+        self.assertIn("const ORIGINAL_CHARS =", any_size)
+        self.assertIn("const LIMIT =", any_size)
+        self.assertIn("charCount(", any_size)
+        self.assertIn("seenInventoryIds", any_size)
+        self.assertIn("exactAudit", any_size)
+        self.assertIn("inlineProtectedOk", any_size)
+        self.assertIn("title: 'No change'", any_size)
+        self.assertIn("MIN_REDUCTION_PCT", any_size)
+        self.assertIn("intentional rule loss must use guided ablation", any_size)
+
+    def test_any_size_bakeoff_behavioral_gates(self):
+        import subprocess
+        script_path = str(ROOT / "bakeoff-any-size.workflow.js")
+        harness = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const raw = fs.readFileSync(process.argv[1], 'utf8').replace('export const meta =', 'const meta =');
+const fn = new Function('args', 'phase', 'agent', 'parallel', 'log', `return (async () => {\n${raw}\n})();`);
+
+async function runCase({ args, items, compactPrimary, verdicts, expectReject }) {
+  const logs = [];
+  let compactIdx = 0;
+  const agent = async (prompt, opts) => {
+    if (opts.phase === 'Inventory') return { protectedFloorChars: 5, items };
+    if (opts.phase === 'Compact') {
+      const k = opts.label;
+      return { primary: compactPrimary(k), linkedFiles: [{ path: 'extra.md', content: 'detail' }], approach: k };
+    }
+    if (opts.phase === 'Verify') return verdicts(opts.label);
+    throw new Error('unexpected phase ' + opts.phase);
+  };
+  const promise = fn(args, () => {}, agent, (thunks) => Promise.all(thunks.map(t => t())), (m) => logs.push(m));
+  if (expectReject) {
+    await assert.rejects(promise);
+    return null;
+  }
+  return await promise;
+}
+
+(async () => {
+  // 1. Unicode code-point counting matches Python len() (`😀` is 1 code point, not 2 UTF-16 units)
+  const r1 = await runCase({
+    args: { file: 'CLAUDE.md', content: 'abc😀\r\n', limit: 4 },
+    items: [
+      { id: 'R1', kind: 'rule', text: 'protected', protected: true },
+      { id: 'R2', kind: 'note', text: 'detail', protected: false },
+    ],
+    compactPrimary: (k) => k === 'compact:condense' ? 'ok' : 'abcdef',
+    verdicts: (label) => {
+      if (label === 'verify:condense') {
+        return {
+          verdicts: [
+            { id: 'R1', status: 'present', inlineProtectedOk: true },
+            { id: 'R2', status: 'present', inlineProtectedOk: true },
+          ],
+          protectedLoss: [], inlineRetention: 100, corpusRetention: 100, retrievalHops: 0, diffComplexity: 1,
+        };
+      }
+      // externalize omits R2 (incomplete audit) -> must fail closed
+      if (label === 'verify:externalize') {
+        return {
+          verdicts: [{ id: 'R1', status: 'present', inlineProtectedOk: false }],
+          protectedLoss: [], inlineRetention: 50, corpusRetention: 100, retrievalHops: 1, diffComplexity: 1,
+        };
+      }
+      // hybrid moves protected item out of inline -> must fail protectedLoss
+      return {
+        verdicts: [
+          { id: 'R1', status: 'present', inlineProtectedOk: false },
+          { id: 'R2', status: 'present', inlineProtectedOk: true },
+        ],
+        protectedLoss: [], inlineRetention: 50, corpusRetention: 100, retrievalHops: 1, diffComplexity: 1,
+      };
+    },
+  });
+  assert.equal(r1.originalChars, 5);
+  assert.equal(r1.winnerKey, 'condense');
+  const ext = r1.comparison.find(c => c.key === 'externalize');
+  assert.equal(ext.auditValid, false);
+  assert.equal(ext.qualified, false);
+  const hyb = r1.comparison.find(c => c.key === 'hybrid');
+  assert.equal(hyb.qualified, false);
+  assert.deepEqual(hyb.protectedLoss, ['R1']);
+
+  // 2. Duplicate inventory IDs fail closed
+  await runCase({
+    args: { file: 'CLAUDE.md', originalChars: 100 },
+    items: [
+      { id: 'DUP', kind: 'rule', text: 'a', protected: true },
+      { id: 'DUP', kind: 'rule', text: 'b', protected: false },
+    ],
+    compactPrimary: () => 'x',
+    verdicts: () => ({ verdicts: [], protectedLoss: [], inlineRetention: 100, corpusRetention: 100, retrievalHops: 0, diffComplexity: 0 }),
+    expectReject: true,
+  });
+
+  // 3. Over-limit noop with no qualifying candidate returns winner: null
+  const r3 = await runCase({
+    args: { file: 'CLAUDE.md', content: '1234567890', limit: 5 },
+    items: [{ id: 'R1', kind: 'rule', text: 'r1', protected: true }],
+    compactPrimary: () => 'still-over-limit',
+    verdicts: () => ({
+      verdicts: [{ id: 'R1', status: 'present', inlineProtectedOk: true }],
+      protectedLoss: [], inlineRetention: 100, corpusRetention: 100, retrievalHops: 0, diffComplexity: 1,
+    }),
+  });
+  assert.equal(r3.winnerKey, null);
+  assert.equal(r3.winner, null);
+
+  // 4. Unrounded 0.96% reduction stays below 1% threshold, and empty inventory fails closed
+  const r4Exact = await runCase({
+    args: { file: 'CLAUDE.md', originalChars: 2500 },
+    items: [{ id: 'R1', kind: 'rule', text: 'r1', protected: true }],
+    compactPrimary: () => 'x'.repeat(2476),
+    verdicts: () => ({
+      verdicts: [{ id: 'R1', status: 'present', inlineProtectedOk: true }],
+      protectedLoss: [], inlineRetention: 100, corpusRetention: 100, retrievalHops: 0, diffComplexity: 1,
+    }),
+  });
+  assert.equal(r4Exact.winnerKey, 'noop');
+  await runCase({
+    args: { file: 'CLAUDE.md', originalChars: 100 },
+    items: [],
+    compactPrimary: () => 'x',
+    verdicts: () => ({ verdicts: [], protectedLoss: [], inlineRetention: 100, corpusRetention: 100, retrievalHops: 0, diffComplexity: 0 }),
+    expectReject: true,
+  });
+})();
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness, script_path],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"node harness failed: {proc.stderr}\n{proc.stdout}")
 
 
 if __name__ == "__main__":
