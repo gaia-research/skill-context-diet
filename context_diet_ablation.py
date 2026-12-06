@@ -1234,12 +1234,19 @@ def reconcile(path: Path) -> Dict[str, Any]:
         return session_summary(root, state)
 
 
+SELF_JUDGED_NOTE = (
+    "The designer model (which wrote the cases/rubrics and judges every run) is also a subject model; "
+    "its evidence is same-model design, judging and subject evidence and is weaker. Disclose this in any claim."
+)
+
+
 def _guidance_cell(root: Path, state: Dict[str, Any], model: str,
                    summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not summary:
         return {
             "modelId": model,
             "judgeModelId": state["designerModel"],
+            "selfJudged": model == state["designerModel"],
             "verdict": "untested",
             "candidatePasses": 0,
             "candidateRuns": 0,
@@ -1254,6 +1261,7 @@ def _guidance_cell(root: Path, state: Dict[str, Any], model: str,
     return {
         "modelId": model,
         "judgeModelId": evidence["judgeModelId"],
+        "selfJudged": evidence["judgeModelId"] == model,
         "verdict": summary["verdict"],
         "candidatePasses": candidate_runs.count("pass"),
         "candidateRuns": len(candidate_runs),
@@ -1304,6 +1312,8 @@ def session_summary(root: Path, state: Dict[str, Any]) -> Dict[str, Any]:
         "drift": drift,
         "models": state["models"],
         "designerModel": state["designerModel"],
+        "selfJudged": state["designerModel"] in state["models"],
+        "selfJudgedNote": SELF_JUDGED_NOTE if state["designerModel"] in state["models"] else None,
         "repetitions": state["repetitions"],
         "concurrency": state.get("concurrency", 1),
         "suiteSha256": state.get("suiteSha256"),
@@ -1420,6 +1430,8 @@ def _emit(data: Dict[str, Any], as_json: bool) -> None:
         print("baselineDelta: %(removedPercentFromBaseline)s%% removed · %(baselineBytes)s → %(currentBytes)s bytes · measured %(measuredAt)s" % comparison)
     if "trialEvidence" in data and data["trialEvidence"]:
         print("trialEvidence: %s" % json.dumps(data["trialEvidence"], sort_keys=True))
+    if data.get("selfJudged"):
+        print("selfJudged: true · %s" % data["selfJudgedNote"])
     for cell in data.get("modelGuidance", []):
         print("model: %(modelId)s · %(verdict)s · candidate %(candidatePasses)s/%(candidateRuns)s · parent %(parentPasses)s/%(parentRuns)s" % cell)
     if "sessions" in data:
