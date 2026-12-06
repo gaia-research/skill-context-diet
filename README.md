@@ -93,7 +93,7 @@ python3 context_diet.py path/to/system-prompt.md --json > baseline.json
 ```
 
 The `--json` baseline feeds the bake-off workflow and the chart generator. For normal compaction,
-`bakeoff-any-size.workflow.js` accepts `{ file, limit, goal }`; its limit is optional and its no-op
+`bakeoff-any-size.workflow.js` accepts `{ file, content, originalChars, limit, goal }`; its limit is optional, `content` or `originalChars` locks the baseline length deterministically, and its no-op
 control prevents an unnecessary rewrite. The original `bakeoff.workflow.js` remains the frozen Lab 001
 reproducibility artifact.
 

@@ -11,8 +11,21 @@ export const meta = {
   ],
 }
 
+function charCount(text) {
+  return Array.from(String(text).replace(/\r\n/g, '\n')).length
+}
+
 const input = args && typeof args === 'object' ? args : {}
 const FILE = typeof input.file === 'string' && input.file ? input.file : 'CLAUDE.md'
+const SOURCE_TEXT = typeof input.content === 'string' && input.content.length > 0
+  ? input.content
+  : null
+const ORIGINAL_CHARS = SOURCE_TEXT !== null
+  ? charCount(SOURCE_TEXT)
+  : (Number.isInteger(input.originalChars) && input.originalChars > 0 ? input.originalChars : null)
+if (ORIGINAL_CHARS === null) {
+  throw new Error('Pass content (source text) or a positive integer originalChars from context_diet.py --json')
+}
 const parsedLimit = Number(input.limit || 0)
 const LIMIT = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : null
 const GOAL = typeof input.goal === 'string' && input.goal
@@ -20,31 +33,78 @@ const GOAL = typeof input.goal === 'string' && input.goal
   : 'Reduce recurring context cost without losing any inventoried knowledge'
 const MIN_REDUCTION_PCT = 1
 
-function countLost(audit) {
-  return new Set([...(audit.missing || []), ...(audit.weakened || [])])
-}
-
 function asPercent(value, fallback = 0) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
+function exactAudit(audit, items, protectedIds) {
+  if (!audit || !Array.isArray(audit.verdicts)) {
+    return { valid: false, reason: 'missing verdicts array', missing: [], weakened: [], protectedLoss: [] }
+  }
+  const expected = new Set(items.map(item => item.id))
+  const seen = new Set()
+  const missing = []
+  const weakened = []
+  const protectedLoss = new Set(Array.isArray(audit.protectedLoss) ? audit.protectedLoss : [])
+
+  for (const v of audit.verdicts) {
+    if (!v || typeof v.id !== 'string' || !expected.has(v.id) || seen.has(v.id)) {
+      return {
+        valid: false,
+        reason: 'audit verdicts contained duplicate, unknown, or malformed item id',
+        missing: [],
+        weakened: [],
+        protectedLoss: [...protectedLoss],
+      }
+    }
+    seen.add(v.id)
+    if (v.status === 'missing') missing.push(v.id)
+    else if (v.status === 'weakened') weakened.push(v.id)
+    else if (v.status !== 'present') {
+      return {
+        valid: false,
+        reason: `invalid verdict status for ${v.id}`,
+        missing: [],
+        weakened: [],
+        protectedLoss: [...protectedLoss],
+      }
+    }
+    if (protectedIds.has(v.id) && (v.status !== 'present' || v.inlineProtectedOk !== true)) {
+      protectedLoss.add(v.id)
+    }
+  }
+
+  if (seen.size !== expected.size) {
+    return {
+      valid: false,
+      reason: `incomplete audit (${seen.size}/${expected.size} items classified)`,
+      missing,
+      weakened,
+      protectedLoss: [...protectedLoss],
+    }
+  }
+  return { valid: true, reason: null, missing, weakened, protectedLoss: [...protectedLoss] }
+}
+
 phase('Inventory')
+const sourceBlock = SOURCE_TEXT !== null
+  ? `\n\n<SOURCE_TEXT>\n${SOURCE_TEXT}\n</SOURCE_TEXT>`
+  : ''
 const inventory = await agent(
-  `Read ${FILE} fully. Return its exact character count and an exhaustive atomic inventory of
+  `Read ${FILE} fully${SOURCE_TEXT !== null ? ' (exact source provided below)' : ''}. Extract an exhaustive atomic inventory of
 all directives, invariants, operational facts, exact literals, procedures, prohibitions, dated state,
 and rationale. Each item needs a stable id, kind, text, and protected boolean. Mark CI-enforced,
 incident-codified, safety, authorization, explicit user-preference, and routing items protected.
 Estimate the irreducible protected inline floor. This is the normal rule-preserving compaction path:
-intentional rule loss belongs to guided ablation instead. User goal: ${GOAL}`,
+intentional rule loss belongs to guided ablation instead. User goal: ${GOAL}${sourceBlock}`,
   {
     label: 'inventory',
     phase: 'Inventory',
     effort: 'high',
     schema: {
       type: 'object',
-      required: ['originalChars', 'protectedFloorChars', 'items'],
+      required: ['protectedFloorChars', 'items'],
       properties: {
-        originalChars: { type: 'integer' },
         protectedFloorChars: { type: 'integer' },
         items: {
           type: 'array',
@@ -64,9 +124,16 @@ intentional rule loss belongs to guided ablation instead. User goal: ${GOAL}`,
   },
 )
 
-if (!inventory) {
-  log('Inventory unavailable; no recommendation produced.')
-  return { file: FILE, goal: GOAL, limit: LIMIT, inventory: null, comparison: [], winnerKey: null, winner: null }
+if (!inventory || !Array.isArray(inventory.items) || inventory.items.length === 0) {
+  throw new Error('Inventory returned zero items; cannot run rule-preserving audit')
+}
+
+const seenInventoryIds = new Set()
+for (const item of inventory.items) {
+  if (!item || typeof item.id !== 'string' || !item.id.trim() || seenInventoryIds.has(item.id)) {
+    throw new Error(`Invalid or duplicate inventory item id: ${item && item.id}`)
+  }
+  seenInventoryIds.add(item.id)
 }
 
 const itemList = inventory.items.map(item =>
@@ -77,9 +144,9 @@ const totalItems = inventory.items.length
 
 const strategies = [
   ['condense', 'Condense in place', 'Remove padding and repetition while keeping all knowledge inline.'],
-  ['externalize', 'Externalize and link', 'Move low-frequency detail one hop away and leave a concise routing stub.'],
+  ['externalize', 'Externalize and link', 'Move low-frequency non-protected detail one hop away; keep every PROTECTED item invariant inline and leave a concise routing stub.'],
   ['telegraphic', 'Telegraphic', 'Use terse wording while preserving every rule and exact literal.'],
-  ['hybrid', 'Hybrid', 'Condense common material and externalize detail, without retiring any item.'],
+  ['hybrid', 'Hybrid', 'Condense common material and externalize non-protected detail while keeping every PROTECTED item invariant inline, without retiring any item.'],
 ]
 
 phase('Compact')
@@ -88,7 +155,9 @@ const generated = await parallel(strategies.map(([key, title, instructions]) => 
 Goal: ${GOAL}. ${LIMIT ? `Hard limit: ${LIMIT}.` : 'No hard limit was supplied; optimize recurring cost.'}
 Protected floor: ${inventory.protectedFloorChars} characters.
 INVENTORY:\n${itemList}
-Every inventoried item must remain recoverable from the primary file plus linked files. Do not
+Every PROTECTED item must retain its load-bearing invariant inline in the primary file (never move a
+protected safety, authorization, or routing constraint solely to a linked file). Every non-protected
+item must remain recoverable from the primary file plus resolvable one-hop linked files. Do not
 retire or delete a rule; intentional rule loss must use guided ablation. Return the primary file,
 linked files, and a short approach.`,
   {
@@ -127,6 +196,8 @@ phase('Verify')
 const audited = await parallel(candidates.map(candidate => () => {
   if (candidate.key === 'noop') return Promise.resolve({
     candidate,
+    auditValid: true,
+    auditError: null,
     missing: [],
     weakened: [],
     protectedLoss: [],
@@ -134,14 +205,16 @@ const audited = await parallel(candidates.map(candidate => () => {
     corpusRetention: 100,
     retrievalHops: 0,
     diffComplexity: 0,
-    chars: inventory.originalChars,
+    chars: ORIGINAL_CHARS,
   })
   return agent(
-    `Adversarially audit the ${candidate.title} candidate. Default to weakened or missing when an
-inventory item is not clearly recoverable. A linked file counts only when the primary file gives a
-resolvable one-hop route. Report missing and weakened item ids separately, plus protectedLoss for
-protected items. Score inline and total-corpus retention from 0 to 100. Count retrieval hops and
-diff complexity.\nINVENTORY:\n${itemList}\nPRIMARY CANDIDATE:\n${candidate.out.primary}
+    `Adversarially audit the ${candidate.title} candidate. Classify EVERY inventory item ID exactly
+once in verdicts with status 'present', 'weakened', or 'missing'. Default to weakened or missing
+when an item is not clearly recoverable. A linked file counts for non-protected detail only when the
+primary file gives a resolvable one-hop route. For PROTECTED items, set inlineProtectedOk=true only
+when the load-bearing invariant itself remains inline in PRIMARY CANDIDATE (a link alone is false).
+Score inline and total-corpus retention from 0 to 100. Count retrieval hops and diff complexity.
+INVENTORY:\n${itemList}\nPRIMARY CANDIDATE:\n${candidate.out.primary}
 ${candidate.out.linkedFiles.map(file => `\nLINKED ${file.path}:\n${file.content}`).join('\n')}`,
     {
       label: `verify:${candidate.key}`,
@@ -149,11 +222,22 @@ ${candidate.out.linkedFiles.map(file => `\nLINKED ${file.path}:\n${file.content}
       effort: 'high',
       schema: {
         type: 'object',
-        required: ['missing', 'weakened', 'protectedLoss', 'inlineRetention',
+        required: ['verdicts', 'protectedLoss', 'inlineRetention',
           'corpusRetention', 'retrievalHops', 'diffComplexity'],
         properties: {
-          missing: { type: 'array', items: { type: 'string' } },
-          weakened: { type: 'array', items: { type: 'string' } },
+          verdicts: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['id', 'status', 'inlineProtectedOk'],
+              properties: {
+                id: { type: 'string' },
+                status: { type: 'string', enum: ['present', 'weakened', 'missing'] },
+                inlineProtectedOk: { type: 'boolean' },
+                reason: { type: 'string' },
+              },
+            },
+          },
           protectedLoss: { type: 'array', items: { type: 'string' } },
           inlineRetention: { type: 'number' },
           corpusRetention: { type: 'number' },
@@ -162,41 +246,54 @@ ${candidate.out.linkedFiles.map(file => `\nLINKED ${file.path}:\n${file.content}
         },
       },
     },
-  ).then(audit => audit ? {
-    candidate,
-    ...audit,
-    chars: candidate.out.primary.length,
-  } : null)
+  ).then(audit => {
+    if (!audit) return null
+    const checked = exactAudit(audit, inventory.items, protectedIds)
+    return {
+      candidate,
+      auditValid: checked.valid,
+      auditError: checked.reason,
+      missing: checked.missing,
+      weakened: checked.weakened,
+      protectedLoss: checked.protectedLoss,
+      inlineRetention: audit.inlineRetention,
+      corpusRetention: audit.corpusRetention,
+      retrievalHops: audit.retrievalHops,
+      diffComplexity: audit.diffComplexity,
+      chars: charCount(candidate.out.primary),
+    }
+  })
 }))
 
 const results = audited.filter(Boolean).map(result => {
-  const lost = countLost(result)
-  const protectedLoss = [...new Set([
-    ...(result.protectedLoss || []),
-    ...[...lost].filter(id => protectedIds.has(id)),
-  ])]
+  const lost = new Set([...result.missing, ...result.weakened])
   const underLimit = !LIMIT || result.chars <= LIMIT
-  const qualified = lost.size === 0 && protectedLoss.length === 0 && underLimit
-  const reduction = inventory.originalChars - result.chars
+  const qualified = result.auditValid && lost.size === 0 && result.protectedLoss.length === 0 && underLimit
+  const reduction = ORIGINAL_CHARS - result.chars
   return {
     key: result.candidate.key,
     title: result.candidate.title,
     approach: result.candidate.out.approach,
     charCount: result.chars,
     reduction,
-    reductionPct: inventory.originalChars
-      ? +((reduction / inventory.originalChars) * 100).toFixed(1)
+    rawReductionPct: ORIGINAL_CHARS ? (reduction / ORIGINAL_CHARS) * 100 : 0,
+    reductionPct: ORIGINAL_CHARS
+      ? +((reduction / ORIGINAL_CHARS) * 100).toFixed(1)
       : 0,
     underLimit,
     underTarget: underLimit,
-    faithfulness: totalItems ? +(((totalItems - lost.size) / totalItems) * 100).toFixed(1) : 100,
+    auditValid: result.auditValid,
+    auditError: result.auditError,
+    faithfulness: !result.auditValid
+      ? 0
+      : (totalItems ? +(((totalItems - lost.size) / totalItems) * 100).toFixed(1) : 100),
     inlineRetention: asPercent(result.inlineRetention),
     corpusRetention: asPercent(result.corpusRetention),
     retrievalHops: result.retrievalHops,
     diffComplexity: asPercent(result.diffComplexity),
-    missing: [...lost].filter(id => (result.missing || []).includes(id)),
-    weakened: [...lost].filter(id => (result.weakened || []).includes(id)),
-    protectedLoss,
+    missing: result.missing,
+    weakened: result.weakened,
+    protectedLoss: result.protectedLoss,
     qualified,
     linkedFiles: result.candidate.out.linkedFiles,
     primary: result.candidate.out.primary,
@@ -207,18 +304,19 @@ phase('Recommend')
 const noOp = results.find(result => result.key === 'noop')
 const safeChanges = results
   .filter(result => result.key !== 'noop' && result.qualified &&
-    result.reductionPct >= MIN_REDUCTION_PCT)
+    result.rawReductionPct >= MIN_REDUCTION_PCT)
   .sort((a, b) =>
     b.reduction - a.reduction ||
     a.retrievalHops - b.retrievalHops ||
     a.diffComplexity - b.diffComplexity)
-const winner = safeChanges[0] || noOp || results[0] || null
+const winner = safeChanges[0] || (noOp && noOp.qualified ? noOp : null)
 
 for (const result of results) {
   log(`${result.title}: ${result.charCount} chars (-${result.reductionPct}%), ` +
     `faithfulness ${result.faithfulness}%, ${result.qualified ? 'QUALIFIED' : 'DISQUALIFIED'}`)
 }
 if (winner) log(`RECOMMENDATION → ${winner.title} @ ${winner.charCount} chars`)
+else log('RECOMMENDATION → none (no candidate met the supplied limit cleanly)')
 
 return {
   file: FILE,
@@ -229,8 +327,8 @@ return {
     protected: protectedIds.size,
     protectedFloorChars: inventory.protectedFloorChars,
   },
-  originalChars: inventory.originalChars,
-  comparison: results.map(({ primary, linkedFiles, ...summary }) => summary),
+  originalChars: ORIGINAL_CHARS,
+  comparison: results.map(({ primary, linkedFiles, rawReductionPct, ...summary }) => summary),
   winnerKey: winner ? winner.key : null,
   winner: winner ? {
     key: winner.key,

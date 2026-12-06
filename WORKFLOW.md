@@ -7,14 +7,17 @@ control so a rewrite is recommended only when it materially reduces inline size.
 
 ## Any-size workflow
 
-Pass workflow arguments as `{ file, limit, goal }`; `file` defaults to `CLAUDE.md`, and `limit` is
-optional. The workflow:
+Pass workflow arguments as `{ file, content, originalChars, limit, goal }`; `file` defaults to `CLAUDE.md`, `limit` is optional, and either `content` (exact source text) or `originalChars` (from `python3 context_diet.py FILE --json`) must be supplied so original length is measured deterministically. The workflow:
 
 1. **Inventories** every directive, invariant, operational fact, exact literal, procedure,
    prohibition, dated state, and rationale.
-2. **Compacts** using condense, externalize, telegraphic, and hybrid strategies, plus a no-op.
-3. **Verifies** every inventoried item adversarially. A linked item counts only through a resolvable
-   one-hop route; weakened or missing items disqualify a candidate.
+2. **Compacts** using condense, externalize, telegraphic, and hybrid strategies, plus a no-op,
+   keeping every protected invariant inline in the primary file.
+3. **Verifies** every inventoried item adversarially with an exact per-item verdict (`present`,
+   `weakened`, or `missing`, plus `inlineProtectedOk` for protected items). A non-protected item
+   counts only through a resolvable one-hop route; incomplete audits, omitted/duplicate IDs,
+   weakened/missing items, or moving a protected invariant out of the primary file disqualify a
+   candidate.
 4. **Recommends** the largest safe reduction meeting the supplied limit, or the no-op when no
    candidate achieves at least a 1% reduction while retaining the complete inventory.
 
